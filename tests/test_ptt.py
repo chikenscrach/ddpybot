@@ -1,8 +1,14 @@
+import asyncio
+from unittest.mock import AsyncMock, call
+
 import pytest
 
 from cmds.ptt import (
+    PTT,
     ArticleNotFoundError,
+    build_full_file,
     normalize_ptt_url,
+    parse_moptt,
     parse_ptt,
     parse_pttweb,
     ptt_to_pttweb_url,
@@ -187,3 +193,137 @@ def test_pttweb_parse_pushes():
 def test_pttweb_missing_article_raises():
     with pytest.raises(ArticleNotFoundError):
         parse_pttweb("<html><head><title>404</title></head><body>找不到頁面</body></html>", PTTWEB_URL)
+
+
+WEBPTT_URL = "https://webptt.com/m.aspx?n=bbs/C_Chat/M.test.html"
+BEST_URL = "https://www.ptt.best/bbs/C_Chat/M.test.html"
+MOPTT_URL = "https://moptt.tw/p/C_Chat.M.test"
+MOPTT_HEADER = """<header id="post-header">
+<span>作者</span><span>tester</span><span>看板</span><a href="/b/C_Chat">C_Chat</a>
+<h1>[閒聊] 備份測試</h1><time>2026/11/29 12:00</time></header>"""
+MOPTT_HTML = f"""<article>{MOPTT_HEADER}<div class="whitespace-pre-wrap">第一行
+第二行</div><section aria-labelledby="comments-title">
+<span>推 <b>12</b></span><span>→ <b>3</b></span><span>噓 <b>1</b></span>
+<ol><li><span>1</span><span>推</span><span class="text-push-id">alice</span>
+<span class="text-push-text">留言</span><span>11/29 12:01</span></li></ol>
+</section></article>"""
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.com/ptt.cc/bbs/C_Chat/M.test.html",
+    "https://www.ptt.cc.example.com/bbs/C_Chat/M.test.html",
+    "https://www.ptt.cc/bbs/C_Chat/index.html",
+])
+def test_normalize_requires_official_article(url):
+    with pytest.raises(ValueError):
+        normalize_ptt_url(url)
+
+
+def test_webptt_numbered_pushes():
+    html = FIXTURE_HTML.replace("推 </span>", "1<sup>F</sup>：推</span>")
+    data = parse_ptt(html, WEBPTT_URL)
+    assert (data["push_count"], data["boo_count"], data["arrow_count"]) == (1, 1, 1)
+    assert data["pushes"][0]["tag"] == "推"
+
+
+def test_missing_best_page_can_include_age_cookie_script():
+    html = '<title>PTT.BEST 批踢踢爆文</title><script>Cookies.set("over18", "1")</script>'
+    with pytest.raises(ArticleNotFoundError):
+        parse_ptt(html, BEST_URL)
+
+
+def test_article_title_can_mention_404():
+    html = FIXTURE_HTML.replace("Re: [閒聊] 測試", "[問題] 遇到 404")
+    assert parse_ptt(html, BEST_URL)["title"] == "[問題] 遇到 404"
+
+
+def test_moptt_preview_uses_full_counts_and_preserves_line_breaks():
+    data = parse_moptt(MOPTT_HTML, MOPTT_URL)
+    assert (data["board"], data["author"], data["time"]) == ("C_Chat", "tester", "2026/11/29 12:00")
+    assert data["body"] == "第一行\n第二行"
+    assert (data["push_count"], data["boo_count"], data["arrow_count"], data["total"]) == (12, 1, 3, 16)
+    assert data["pushes"] == [{"tag": "推", "userid": "alice", "content": "留言", "datetime": "11/29 12:01"}]
+    attachment = build_full_file(data, MOPTT_URL)
+    try:
+        assert "推文列表 (1/16則)" in attachment.fp.read().decode()
+    finally:
+        attachment.close()
+
+
+def test_moptt_reads_inline_pushes_and_unlinked_board():
+    header = MOPTT_HEADER.replace('<a href="/b/C_Chat">C_Chat</a>', '<span>C_Chat</span>')
+    html = f"""<article>{header}<div class="whitespace-pre-wrap">內文
+※ 發信站: 批踢踢實業坊<div class="push"><span class="push-tag">噓</span>
+<span class="push-userid">bob</span><span class="push-content">: 留言</span></div></div></article>"""
+    data = parse_moptt(html, MOPTT_URL)
+    assert data["board"] == "C_Chat"
+    assert data["total"] == data["boo_count"] == 1
+    assert data["body"] == "內文"
+    assert "留言" not in data["full_raw"]
+    assert data["pushes"][0]["content"] == "留言"
+
+
+@pytest.mark.parametrize(("source_url", "html", "prior_responses"), [
+    (URL, FIXTURE_HTML, []),
+    (WEBPTT_URL, FIXTURE_HTML, [ArticleNotFoundError()]),
+    (BEST_URL, FIXTURE_HTML, [ArticleNotFoundError(), "<html>看板首頁</html>"]),
+    (MOPTT_URL, MOPTT_HTML, [ArticleNotFoundError(), ValueError("HTTP 403"), "<html>未收錄</html>"]),
+    (PTTWEB_URL, PTTWEB_FIXTURE_HTML, [
+        ArticleNotFoundError(), ValueError("連線逾時"), ArticleNotFoundError(), "<html>未收錄</html>",
+    ]),
+])
+def test_command_uses_first_available_article(source_url, html, prior_responses):
+    async def run():
+        cog = PTT(None)
+        cog._fetch_html = AsyncMock(side_effect=[*prior_responses, html])
+        interaction = AsyncMock()
+        await cog.ptt.callback(cog, interaction, URL + "?from=share#comments")
+        expected = [call(URL), *(call(u, backup=True) for u in (WEBPTT_URL, BEST_URL, MOPTT_URL, PTTWEB_URL))]
+        assert cog._fetch_html.await_args_list == expected[:len(prior_responses) + 1]
+        reply = interaction.followup.send.call_args.kwargs
+        embed, view = reply["embed"], reply["view"]
+        assert embed.url == view.url == source_url
+        link = next(button for button in view.children if button.url)
+        assert link.url == source_url
+        if source_url == URL:
+            assert link.label == "開啟原文"
+            assert "備份" not in embed.footer.text
+        else:
+            site = source_url.split("/")[2].removeprefix("www.")
+            assert site in link.label and site in embed.description and site in embed.footer.text
+            attachment = build_full_file(view.article_data, view.url)
+            try:
+                assert f"來源: {site} 備份" in attachment.fp.read().decode()
+            finally:
+                attachment.close()
+
+    asyncio.run(run())
+
+
+def test_all_archives_missing_or_wrong_article():
+    other_article = '<link rel="canonical" href="https://www.ptt.best/bbs/C_Chat/M.other.html">'
+    cog = PTT(None)
+    cog._fetch_html = AsyncMock(side_effect=[
+        ArticleNotFoundError(), FIXTURE_HTML.replace("C_Chat", "Steam"),
+        FIXTURE_HTML.replace("<head>", "<head>" + other_article),
+        "<html>沒有這篇文章</html>", ArticleNotFoundError(),
+    ])
+    with pytest.raises(ArticleNotFoundError, match="各備份站都找不到"):
+        asyncio.run(cog._fetch_article(URL))
+
+
+def test_unreachable_archive_is_reported_separately_from_missing():
+    cog = PTT(None)
+    cog._fetch_html = AsyncMock(side_effect=[
+        ArticleNotFoundError(), ValueError("HTTP 503"), *[ArticleNotFoundError()] * 3,
+    ])
+    with pytest.raises(ValueError, match=r"無法從 webptt\.com 確認備份"):
+        asyncio.run(cog._fetch_article(URL))
+
+
+def test_official_connection_error_stays_an_error():
+    cog = PTT(None)
+    cog._fetch_html = AsyncMock(side_effect=ValueError("過18驗證失敗"))
+    with pytest.raises(ValueError, match="過18驗證失敗"):
+        asyncio.run(cog._fetch_article(URL))
+    cog._fetch_html.assert_awaited_once_with(URL)
