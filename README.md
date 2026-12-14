@@ -13,7 +13,7 @@ DDPYBOT 是以 `discord.py` 開發的多功能 Discord Bot，整合 AI 對話、
 
 - **AI 對話**：OpenRouter / Groq，多輪上下文、引用訊息與圖片輸入。
 - **音樂播放**：YouTube／Bilibili 點歌、YouTube 播放清單、佇列與順位調整、單曲／清單循環、播放紀錄與快速重播、本機快取與 FFmpeg 播放。
-- **資訊查詢**：中央氣象署地震資訊、PTT 文章與 Danbooru 圖片。
+- **資訊查詢**：中央氣象署地震資訊、PTT 文章與 Danbooru 圖片。使用 `/ptt` 貼上原文網址，原站找不到文章時會依序查詢 WEB批踢踢、PTT.BEST、Mo PTT 鄉公所及 pttweb.cc。回覆和文字檔會標示實際來源。
 - **社群功能**：每日隨機標記、排行榜、統計與管理指令。
 - **啟動通知**：各伺服器可指定通知頻道，機器人每次啟動時通知一次，也可停用。
 - **互動介面**：Discord Buttons、Views、分頁與系統資訊面板。
